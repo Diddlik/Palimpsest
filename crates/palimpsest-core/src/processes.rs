@@ -84,7 +84,7 @@ unsafe fn display_name(path: PCWSTR) -> Option<String> {
     // Win32 returns translation lengths in bytes, and string lengths in UTF-16 units.
     let translations = slice::from_raw_parts(value.cast::<u16>(), len as usize / 2);
     for field in ["FileDescription", "ProductName"] {
-        for pair in translations.chunks_exact(2) {
+        for pair in translations.as_chunks::<2>().0 {
             let key = HSTRING::from(format!("\\StringFileInfo\\{:04x}{:04x}\\{field}", pair[0], pair[1]));
             if VerQueryValueW(block, &key, &mut value, &mut len).as_bool()
                 && !value.is_null() && len != 0
