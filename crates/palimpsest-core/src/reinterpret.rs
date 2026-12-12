@@ -3,8 +3,9 @@
 //! Maps buffered physical keys to the characters they would produce under an
 //! arbitrary keyboard layout, without touching the live keyboard state:
 //!
-//! - We pass our own zeroed key-state array, so reinterpretation is independent
-//!   of which modifiers are physically held and never mutates system state.
+//! - We pass our own key-state array (only the Shift/Caps Lock recorded with each
+//!   key), so reinterpretation is independent of which modifiers are physically
+//!   held and never mutates system state.
 //! - Loaded `HKL`s are cached per KLID; `LoadKeyboardLayoutW` without
 //!   `KLF_ACTIVATE` resolves a layout without switching the user to it.
 //! - Dead keys are handled defensively: `ToUnicodeEx` keeps a thread-internal
@@ -17,7 +18,7 @@ use std::sync::Mutex;
 use windows::core::PCWSTR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, LoadKeyboardLayoutW, MapVirtualKeyExW, ToUnicodeEx, VkKeyScanExW,
-    ACTIVATE_KEYBOARD_LAYOUT_FLAGS, HKL, MAPVK_VK_TO_VSC, VK_SPACE,
+    ACTIVATE_KEYBOARD_LAYOUT_FLAGS, HKL, MAPVK_VK_TO_VSC, MAPVK_VSC_TO_VK, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -61,27 +62,44 @@ fn flush_dead_key(hkl: HKL) {
     }
 }
 
+/// The virtual key that physical key `scan` carries under `hkl`, or `fallback`
+/// when the layout doesn't know that key.
+///
+/// Virtual keys are assigned *per layout*: QWERTZ swaps `Z`/`Y` relative to
+/// QWERTY, and the OEM codes move around freely. `ToUnicodeEx` translates by
+/// virtual key, so feeding it the one another layout assigned yields a different
+/// physical key's character (German `z` → `ы` instead of `з`). Only the scan code
+/// identifies a key across layouts.
+fn vk_under(scan: u32, hkl: HKL, fallback: u32) -> u32 {
+    match unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, hkl) } {
+        0 => fallback,
+        vk => vk,
+    }
+}
+
 impl Reinterpreter for WinReinterpreter {
     fn reinterpret(&self, keys: &[Key], klid: &str) -> String {
         let Some(hkl) = self.hkl_for(klid) else { return String::new() };
 
-        // Zeroed state = no modifiers held → unshifted (lowercase) interpretation,
-        // which matches how the scorer lowercases everything anyway.
-        let keystate = [0u8; 256];
+        // Our own key state rather than the live one, carrying just the Shift and
+        // Caps Lock each key was typed with.
+        let mut keystate = [0u8; 256];
         let mut out = String::new();
 
         flush_dead_key(hkl);
         for key in keys {
+            keystate[0x10] = if key.shift { 0x80 } else { 0 }; // VK_SHIFT held
+            keystate[0x14] = key.caps as u8; // VK_CAPITAL toggled
             // Buffered keys carry the real scan code from the hook. Synthetic
             // probes (layout fingerprinting) leave it zero, so derive it — some
             // layouts translate nothing without one.
-            let scan = match key.scan {
-                0 => unsafe { MapVirtualKeyExW(key.vk, MAPVK_VK_TO_VSC, hkl) },
-                s => s,
+            let (vk, scan) = match key.scan {
+                0 => (key.vk, unsafe { MapVirtualKeyExW(key.vk, MAPVK_VK_TO_VSC, hkl) }),
+                s => (vk_under(s, hkl, key.vk), s),
             };
             let mut buf = [0u16; 8];
             let n = unsafe {
-                ToUnicodeEx(key.vk, scan, &keystate, &mut buf, 0, hkl)
+                ToUnicodeEx(vk, scan, &keystate, &mut buf, 0, hkl)
             };
             match n {
                 // Normal: n code units produced.
@@ -126,7 +144,10 @@ impl WinReinterpreter {
         if shift_state & 0x1 != 0 {
             keystate[0x10] = 0x80; // VK_SHIFT held high → the shifted (upper) form
         }
-        let scan = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, to) };
+        // Cross over on the physical key: its scan code comes from `from`, its
+        // virtual key from `to`.
+        let scan = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, from) };
+        let vk = vk_under(scan, to, vk);
         let mut buf = [0u16; 8];
         let n = unsafe { ToUnicodeEx(vk, scan, &keystate, &mut buf, 0, to) };
         match n {
@@ -215,5 +236,54 @@ pub fn current_layout_klid() -> String {
     }
     // Still unknown: the language id is right for every standard layout, and is
     // exactly the behaviour Palimpsest had before substitutes were handled.
-    format!("{:08x}", (raw as usize) & 0xFFFF)
+    // Remember the answer: this runs per typed character, and the rebuild above
+    // reads the registry.
+    let fallback = format!("{:08x}", (raw as usize) & 0xFFFF);
+    map.insert(raw, fallback.clone());
+    fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayoutList, UnloadKeyboardLayout};
+
+    const DE: &str = "00000407";
+    const RU: &str = "00000419";
+
+    fn loaded() -> Vec<isize> {
+        let mut list = [HKL::default(); 64];
+        let n = unsafe { GetKeyboardLayoutList(Some(&mut list)) };
+        list[..n as usize].iter().map(|h| h.0 as isize).collect()
+    }
+
+    /// QWERTZ and QWERTY-based layouts give the `z`/`y` keys swapped virtual-key
+    /// codes (and the OEM keys unrelated ones), so only the scan code says which
+    /// key was pressed. One test, because it loads layouts into the session and
+    /// must unload the ones that weren't there before.
+    #[test]
+    fn conversion_follows_the_physical_key_not_the_virtual_key() {
+        let before = loaded();
+        let r = WinReinterpreter::new();
+        let forward = r.transliterate("zyZß", DE, RU);
+        let back = r.transliterate("няН", RU, DE);
+        // The German `z` and `y` keys as the hook reports them while German is active.
+        let z = Key { vk: 0x5A, scan: 0x15, shift: false, caps: false };
+        let keys = [z, Key { vk: 0x59, scan: 0x2C, ..z }];
+        let typed = r.reinterpret(&keys, DE);
+        let reinterpreted = r.reinterpret(&keys, RU);
+        // Shift, Caps Lock, and both together (which cancel out).
+        let cased =
+            [Key { shift: true, ..z }, Key { caps: true, ..z }, Key { shift: true, caps: true, ..z }];
+        let (cased_de, cased_ru) = (r.reinterpret(&cased, DE), r.reinterpret(&cased, RU));
+        for raw in loaded().into_iter().filter(|h| !before.contains(h)) {
+            let _ = unsafe { UnloadKeyboardLayout(HKL(raw as _)) };
+        }
+
+        assert_eq!(typed, "zy");
+        assert_eq!(reinterpreted, "ня");
+        assert_eq!((cased_de.as_str(), cased_ru.as_str()), ("ZZz", "ННн"));
+        assert_eq!(forward, "няН-");
+        assert_eq!(back, "zyZ");
+    }
 }

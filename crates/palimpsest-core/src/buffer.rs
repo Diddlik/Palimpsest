@@ -13,12 +13,16 @@
 use crate::RawKey;
 
 /// A buffered physical keystroke: enough to reinterpret it under any layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Key {
     /// Virtual-key code.
     pub vk: u32,
     /// Hardware scan code — the layout-independent physical key identity.
     pub scan: u32,
+    /// Shift was held.
+    pub shift: bool,
+    /// Caps Lock was on.
+    pub caps: bool,
 }
 
 /// A word finished by a boundary keystroke.
@@ -75,6 +79,8 @@ fn classify(vk: u32) -> Class {
 #[derive(Debug, Default)]
 pub struct WordBuffer {
     keys: Vec<Key>,
+    shift: bool,
+    caps: bool,
 }
 
 impl WordBuffer {
@@ -107,6 +113,12 @@ impl WordBuffer {
         std::mem::take(&mut self.keys)
     }
 
+    /// Set the Shift / Caps Lock state that the next pushed keys are typed with.
+    pub fn set_case(&mut self, shift: bool, caps: bool) {
+        self.shift = shift;
+        self.caps = caps;
+    }
+
     /// Feed one **key-down** event. Returns the [`Completed`] word when this
     /// event ends a non-empty word (a boundary after some characters);
     /// otherwise `None`. Key-ups should be filtered out by the caller.
@@ -114,7 +126,12 @@ impl WordBuffer {
         debug_assert!(!key.up, "WordBuffer::push expects key-down events only");
         match classify(key.vk) {
             Class::Char => {
-                self.keys.push(Key { vk: key.vk, scan: key.scan });
+                self.keys.push(Key {
+                    vk: key.vk,
+                    scan: key.scan,
+                    shift: self.shift,
+                    caps: self.caps,
+                });
                 None
             }
             Class::Backspace => {
@@ -174,6 +191,16 @@ mod tests {
         let w = b.push(down(VK_SPACE)).unwrap();
         assert_eq!(w.keys.iter().map(|k| k.vk).collect::<Vec<_>>(), vec![0x41]);
         assert_eq!(w.boundary, VK_SPACE);
+    }
+
+    #[test]
+    fn keys_remember_the_case_they_were_typed_with() {
+        let mut b = WordBuffer::new();
+        b.set_case(true, false);
+        b.push(down(0x41));
+        b.set_case(false, false);
+        b.push(down(0x42));
+        assert_eq!(b.current().iter().map(|k| k.shift).collect::<Vec<_>>(), vec![true, false]);
     }
 
     #[test]

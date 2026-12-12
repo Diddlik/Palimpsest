@@ -41,6 +41,9 @@ Rust workspace, two crates:
   over six panes (General, Layouts, Hotkeys, History, Diary, About); a `.pane` is
   shown by `.active`, and `main.js` keeps exactly one tab and one pane marked.
   User-facing text is localized — see "Localization" below.
+  The ignored-process picker reads optional Windows executable descriptions on
+  a blocking worker. It filters by filename or display name and saves only the
+  executable filename, which the engine uses for matching.
 - `crates/palimpsest-core/examples` — manual Windows spike programs
   (`spike_hook`, `spike_correct`, `spike_context`); interactive, not a substitute
   for tests.
@@ -112,6 +115,20 @@ churn. Match the formatting of the surrounding code instead.
 Prefer small modules with explicit names (`buffer`, `scoring`, `runtime`,
 `commands`). `snake_case` for functions, modules, variables, tests;
 `PascalCase` for types; `SCREAMING_SNAKE_CASE` for constants.
+
+## Layout Mapping
+
+**Cross layouts on the scan code, never the virtual key.** Virtual keys are
+assigned per layout: QWERTZ swaps `Z`/`Y` against QWERTY-based layouts and the
+OEM codes (`ü ö ß +`) move freely. Carrying a VK across turned German `z` into
+`ы` instead of `з` on the German-keyboard phonetic layout. `reinterpret::vk_under`
+looks the VK up again under the target layout; both `reinterpret` and
+`transliterate` must go through it.
+
+Each buffered `Key` records the Shift and Caps Lock it was typed with, so
+corrections and undo keep the case. `analyze` still *judges* the unshifted text
+and uses the cased text only for what it injects; keep those apart, or `!` stops
+counting as a digit key and the guardrails shift.
 
 ## Scoring Data
 
@@ -216,6 +233,16 @@ swallowed as shortcuts.
 upgrade picks it up; the older two default to `0` because a partial file could
 otherwise resurrect a *bare* typing key. An explicit `0` always means "the user
 cleared it" and is never migrated back.
+
+`Engine::mods` is reconciled with the OS on the idle tick, because Win+L, UAC and
+elevated windows swallow key-ups and a stuck modifier kills every chord. Modifiers
+we released synthetically are exempt until their real key event arrives.
+
+The word in progress is rendered under `Engine::word_layout`, the layout active at
+its last character, not the one active at the hotkey: users switch layout first
+and press the hotkey second. It tries `suggest` and then falls back to the
+never-refuses path below. `LastWord::after_key` keeps `last` in step with the
+caret and drops it when it no longer describes the text there.
 
 **The manual hotkey's last-word path works from rendered text, not keys.**
 `Engine::last` holds the word as it currently appears on screen plus its layout,
@@ -373,7 +400,14 @@ the safety net.
 
 The workflow runs the tests, builds the NSIS installer and the signed updater
 artifacts (`createUpdaterArtifacts`), and publishes a GitHub release carrying
-`latest.json`.
+`latest.json`. The release body in `release.yml` is generic on purpose; write
+the "What's new" notes afterwards with `gh release edit v<version> --notes …`
+instead of hardcoding them in the workflow, where they go stale.
+
+`docs/how-it-works.svg` (README infographic) is hand-written SVG.
+`docs/screenshots/{en,ru}/` are rendered from `ui/` in headless Edge with
+`window.__TAURI__` mocked by sample data; reshoot them when the settings UI
+changes visibly.
 
 The in-app updater (`commands::check_update` / `install_update`, Settings →
 Updates) polls `releases/latest/download/latest.json` and verifies the package
