@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{select, Receiver, Sender};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
 
 use crate::analyze::{analyze, suggest, suggest_text, Decision, Reinterpreter};
 use crate::buffer::{Completed, WordBuffer};
@@ -49,6 +50,8 @@ const SELECTION_POLL_INTERVAL: Duration = Duration::from_millis(15);
 /// sits right past the word+space, so the backspace count is exact. Tab/Enter
 /// move the caret or submit, so auto-correcting them is unsafe; we skip them.
 const VK_SPACE: u32 = 0x20;
+const VK_BACK: u32 = 0x08;
+const VK_CAPITAL: i32 = 0x14;
 
 /// Map a modifier virtual-key (generic or L/R variant) to its [`Config`] bit,
 /// or `None` for non-modifier keys. Lets the engine track which modifiers are
@@ -62,6 +65,59 @@ fn modifier_bit(vk: u32) -> Option<u8> {
         0x5B | 0x5C => Some(MOD_WIN),            // L / R Win
         _ => None,
     }
+}
+
+/// Whether any physical key behind a single [`Config`] modifier bit is down now.
+fn modifier_is_down(bit: u8) -> bool {
+    use crate::config::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+    let vks: &[i32] = match bit {
+        MOD_SHIFT => &[0x10],
+        MOD_CONTROL => &[0x11],
+        MOD_ALT => &[0x12],
+        _ => &[0x5B, 0x5C], // MOD_WIN has no side-independent virtual key
+    };
+    vks.iter().any(|&vk| unsafe { GetAsyncKeyState(vk) } < 0)
+}
+
+/// Modifiers currently held, tracked from the key stream.
+#[derive(Debug, Default)]
+struct Modifiers {
+    /// Bitmask of `MOD_*`.
+    held: u8,
+    /// Subset of `held` that we released synthetically before injecting. The OS
+    /// reports these as up although the user still holds them.
+    released: u8,
+}
+
+impl Modifiers {
+    fn on_edge(&mut self, bit: u8, up: bool) {
+        self.released &= !bit;
+        if up {
+            self.held &= !bit;
+        } else {
+            self.held |= bit;
+        }
+    }
+
+    /// Drop modifiers whose key-up never reached the hook: Win+L, UAC, and an
+    /// elevated window all swallow it. A modifier left stuck makes every later
+    /// chord fail the exact match, so all hotkeys go dead until it is pressed
+    /// again. Only valid while no key events are pending.
+    fn reconcile(&mut self, is_down: impl Fn(u8) -> bool) {
+        for bit in (0..8).map(|i| 1u8 << i) {
+            if self.held & !self.released & bit != 0 && !is_down(bit) {
+                self.held &= !bit;
+            }
+        }
+    }
+}
+
+/// Win+Space (optionally with Shift) switches the layout without touching the
+/// text, so unlike other shortcuts it must not forget the word: noticing the
+/// wrong layout, switching it, then pressing the hotkey is the normal workflow.
+fn is_layout_switch(vk: u32, mods: u8) -> bool {
+    use crate::config::{MOD_SHIFT, MOD_WIN};
+    vk == VK_SPACE && mods & !MOD_SHIFT == MOD_WIN
 }
 
 /// Whether the held modifiers turn a key into a shortcut rather than typing.
@@ -152,8 +208,8 @@ fn restore_clipboard(saved: Option<String>) {
     }
 }
 
-/// The last word finished with a space, kept so the manual hotkey can still fix
-/// it after the fact.
+/// The word right before the caret, kept so the manual hotkey can still fix it
+/// after the fact: finished with a space, or just converted by the hotkey.
 ///
 /// It holds the word **as it currently appears on screen**, not the physical
 /// keys that produced it. That is what makes the hotkey dependable: the keys
@@ -166,6 +222,25 @@ struct LastWord {
     text: String,
     /// KLID the word is currently rendered in — what undo restores.
     layout: String,
+    /// The space between the word and the caret, if there is one.
+    boundary: Option<char>,
+}
+
+impl LastWord {
+    /// Follow a key that arrived while no word was being typed, so the word keeps
+    /// describing what is directly before the caret. `None` once it no longer
+    /// does — converting then would erase the wrong characters.
+    fn after_key(mut self, vk: u32) -> Option<Self> {
+        match (vk, self.boundary) {
+            (VK_SPACE, None) => self.boundary = Some(' '),
+            (VK_BACK, Some(_)) => self.boundary = None,
+            (VK_BACK, None) => {
+                self.text.pop();
+            }
+            _ => return None,
+        }
+        (!self.text.is_empty()).then_some(self)
+    }
 }
 
 /// The most recent correction the engine made, retained so it can be reverted by
@@ -186,15 +261,18 @@ struct LastCorrection {
 struct Engine {
     config: Arc<ArcSwap<Config>>,
     buffer: WordBuffer,
+    /// KLID that was active at the last character typed into `buffer`. Read then
+    /// rather than when the word is evaluated, because the user may have switched
+    /// layouts in between and the text on screen doesn't change with it.
+    word_layout: String,
     models: Models,
     reinterp: WinReinterpreter,
     context: Context,
     last: Option<LastWord>,
     last_correction: Option<LastCorrection>,
     events: Sender<EngineEvent>,
-    /// Currently-held modifier keys (bitmask of `MOD_*`), tracked from the key
-    /// stream so chorded hotkeys can be recognised.
-    mods: u8,
+    /// Currently-held modifier keys, so chorded hotkeys can be recognised.
+    mods: Modifiers,
     /// Last clipboard sequence number the diary-capture watcher saw, so it only
     /// reads the clipboard when it actually changes — and can skip the change
     /// Palimpsest's own selection conversion causes.
@@ -210,13 +288,14 @@ impl Engine {
         Self {
             config,
             buffer: WordBuffer::new(),
+            word_layout: String::new(),
             models: Models::with_user_words(user_words),
             reinterp: WinReinterpreter::new(),
             context: Context::new(),
             last: None,
             last_correction: None,
             events,
-            mods: 0,
+            mods: Modifiers::default(),
             clip_seq: clipboard::sequence(),
         }
     }
@@ -244,11 +323,7 @@ impl Engine {
         // Track modifier state from both press and release. Modifiers never form
         // words nor fire the hotkey on their own.
         if let Some(bit) = modifier_bit(key.vk) {
-            if key.up {
-                self.mods &= !bit;
-            } else {
-                self.mods |= bit;
-            }
+            self.mods.on_edge(bit, key.up);
             return;
         }
         if key.up {
@@ -264,20 +339,23 @@ impl Engine {
             self.on_manual(&config);
             return; // the hotkey itself is not part of any word
         }
-        if selection_hotkey_matches(key.vk, self.mods, &config) {
+        if selection_hotkey_matches(key.vk, self.mods.held, &config) {
             self.on_convert_selection(&config);
             return; // the hotkey itself is not part of any word
         }
-        if undo_hotkey_matches(key.vk, self.mods, &config) {
+        if undo_hotkey_matches(key.vk, self.mods.held, &config) {
             tracing::info!("undo hotkey fired");
             // Same release-first rule as the other two: the chord is still
             // physically held, so the injected backspaces would otherwise run as
             // Ctrl+Backspace and eat a whole word.
-            inject::release_modifiers(self.mods);
+            self.release_modifiers();
             self.on_undo();
             return; // the hotkey itself is not part of any word
         }
-        if is_shortcut(self.mods) {
+        if is_layout_switch(key.vk, self.mods.held) {
+            return;
+        }
+        if is_shortcut(self.mods.held) {
             // Ctrl+V, Ctrl+Z, Alt+… change the text behind our back (a paste
             // puts unseen text after the buffered word), so the word is no
             // longer something we can safely correct.
@@ -285,15 +363,32 @@ impl Engine {
             self.last = None;
             return;
         }
+        // A Shift we released synthetically no longer shifts what is typed.
+        let shift = self.mods.held & !self.mods.released & crate::config::MOD_SHIFT != 0;
+        let caps = unsafe { GetKeyState(VK_CAPITAL) } & 1 != 0;
+        self.buffer.set_case(shift, caps);
+        let before = self.buffer.len();
         if let Some(done) = self.buffer.push(key) {
             self.on_word(done, &config);
+        } else if self.buffer.len() > before {
+            self.word_layout = current_layout_klid();
+        } else if before == 0 {
+            self.last = self.last.take().and_then(|last| last.after_key(key.vk));
+        } else if key.vk != VK_BACK {
+            self.last = None; // the caret moved away mid-word
         }
+    }
+
+    /// Release the held chord before injecting — see [`inject::release_modifiers`].
+    fn release_modifiers(&mut self) {
+        inject::release_modifiers(self.mods.held);
+        self.mods.released = self.mods.held;
     }
 
     /// Whether `vk` plus the currently-held modifiers match the configured
     /// manual hotkey.
     fn matches_hotkey(&self, vk: u32, config: &Config) -> bool {
-        hotkey_matches(vk, self.mods, config)
+        hotkey_matches(vk, self.mods.held, config)
     }
 
     /// A completed word: record it in the diary if that is switched on, then
@@ -308,7 +403,7 @@ impl Engine {
             self.last = None;
             return;
         }
-        let current = current_layout_klid();
+        let current = self.word_layout.clone();
         let typed = self.reinterp.reinterpret(&done.keys, &current);
         self.record(config, &typed);
 
@@ -325,12 +420,14 @@ impl Engine {
             config.sensitivity,
         );
         self.last = match decision {
-            Decision::Keep => Some(LastWord { text: typed, layout: current }),
+            Decision::Keep => {
+                Some(LastWord { text: typed, layout: current, boundary: Some(' ') })
+            }
             // A corrected word stays reachable, now described by the correction:
             // pressing the manual hotkey converts it straight back.
             Decision::Correct { .. } => self
                 .run(typed, &current, &decision, Some(' '), false)
-                .map(|(text, layout)| LastWord { text, layout }),
+                .map(|(text, layout)| LastWord { text, layout, boundary: Some(' ') }),
         };
     }
 
@@ -363,6 +460,7 @@ impl Engine {
     /// own selection-conversion writes, which reset [`Engine::clip_seq`] on the way
     /// out.
     fn on_tick(&mut self) {
+        self.mods.reconcile(modifier_is_down);
         let config = self.config.load();
         if !config.enabled || !config.diary_enabled || !config.diary_capture_clipboard {
             // Keep the baseline current while the feature is off, so turning it on
@@ -402,27 +500,37 @@ impl Engine {
         // "the chord never reached the hook" from "it fired but declined".
         tracing::info!("manual hotkey fired");
         if let Some(reason) = self.blocked(config) {
-            tracing::debug!(%reason, "manual correction suppressed by context");
+            tracing::info!(%reason, "manual correction suppressed by context");
             return;
         }
         // The chord that triggered us is still physically held; drop its
         // modifiers so the injected backspaces don't run as Ctrl+Backspace etc.
-        inject::release_modifiers(self.mods);
-        let current = current_layout_klid();
+        self.release_modifiers();
         if !self.buffer.is_empty() {
-            let keys = self.buffer.take_current();
-            let decision =
-                suggest(&keys, &current, &config.layout_pairs, &self.reinterp, &self.models);
-            let original = self.reinterp.reinterpret(&keys, &current);
-            // In-progress word: no boundary to re-emit.
-            self.run(original, &current, &decision, None, true);
-            self.last = None;
+            let keys = self.buffer.current().to_vec();
+            let current = self.word_layout.clone();
+            let text = self.reinterp.reinterpret(&keys, &current);
+            let word = LastWord { text, layout: current, boundary: None };
+            match suggest(&keys, &word.layout, &config.layout_pairs, &self.reinterp, &self.models) {
+                // Scoring declined (or the word is too short to score), but the
+                // user asked, so convert anyway — see `convert_last`.
+                Decision::Keep => self.last = self.convert_last(word, config),
+                decision => {
+                    self.last = self
+                        .run(word.text, &word.layout, &decision, None, true)
+                        .map(|(text, layout)| LastWord { text, layout, boundary: None });
+                }
+            }
+            // `last` now describes the word, so a second press converts it back.
+            self.buffer.clear();
         } else if let Some(last) = self.last.take() {
             self.last = self.convert_last(last, config);
+        } else {
+            tracing::info!("manual hotkey: no word before the caret to convert");
         }
     }
 
-    /// Convert the last finished word to the other layout, returning what now
+    /// Convert the word before the caret to the other layout, returning what now
     /// stands in its place so a second press converts it back.
     ///
     /// This works from the rendered text rather than the buffered keys, which is
@@ -446,8 +554,9 @@ impl Engine {
             text: correction.text,
             target_layout: correction.target_layout,
         };
-        self.run(last.text, &last.layout, &decision, Some(' '), true)
-            .map(|(text, layout)| LastWord { text, layout })
+        let boundary = last.boundary;
+        self.run(last.text, &last.layout, &decision, boundary, true)
+            .map(|(text, layout)| LastWord { text, layout, boundary })
     }
 
     /// Convert the user's current *selection* to the other layout: copy it,
@@ -477,7 +586,7 @@ impl Engine {
         // held; release its modifiers first so the synthetic Ctrl+C actually
         // copies (not Ctrl+Shift+C) and the replacement typing isn't swallowed as
         // a shortcut — otherwise the selection is deleted instead of converted.
-        inject::release_modifiers(self.mods);
+        self.release_modifiers();
         // Snapshot what the user had, and note the clipboard's change counter so
         // we can recognise the copy landing without emptying anything first.
         let saved = clipboard::get_text();
@@ -742,6 +851,53 @@ mod tests {
 
         let off = Config { undo_hotkey: 0, ..Config::default() };
         assert!(!undo_hotkey_matches(0, 0, &off));
+    }
+
+    #[test]
+    fn lost_key_up_does_not_leave_a_modifier_stuck() {
+        use crate::config::MOD_WIN;
+        let mut m = Modifiers::default();
+        m.on_edge(MOD_WIN, false); // Win+L: the key-up goes to the lock screen
+        m.reconcile(|_| false);
+        assert_eq!(m.held, 0);
+    }
+
+    #[test]
+    fn reconcile_keeps_modifiers_the_user_still_holds() {
+        let chord = MOD_CONTROL | MOD_SHIFT;
+        let mut m = Modifiers::default();
+        m.on_edge(MOD_CONTROL, false);
+        m.on_edge(MOD_SHIFT, false);
+        m.reconcile(|_| true);
+        assert_eq!(m.held, chord);
+        // We released them synthetically, so the OS says "up" — pressing F9 again
+        // without letting go must still match.
+        m.released = chord;
+        m.reconcile(|_| false);
+        assert_eq!(m.held, chord);
+        m.on_edge(MOD_CONTROL, true);
+        m.on_edge(MOD_SHIFT, true);
+        assert_eq!((m.held, m.released), (0, 0));
+    }
+
+    #[test]
+    fn win_space_is_a_layout_switch_not_a_shortcut() {
+        use crate::config::MOD_WIN;
+        assert!(is_layout_switch(VK_SPACE, MOD_WIN));
+        assert!(is_layout_switch(VK_SPACE, MOD_WIN | MOD_SHIFT));
+        assert!(!is_layout_switch(VK_SPACE, MOD_CONTROL));
+        assert!(!is_layout_switch(0x56, MOD_WIN)); // Win+V
+    }
+
+    #[test]
+    fn last_word_follows_the_caret() {
+        let word = |boundary| LastWord { text: "да".into(), layout: "00000419".into(), boundary };
+        assert_eq!(word(None).after_key(VK_SPACE).unwrap().boundary, Some(' '));
+        let erased = word(Some(' ')).after_key(VK_BACK).unwrap();
+        assert_eq!((erased.text.as_str(), erased.boundary), ("да", None));
+        assert_eq!(erased.after_key(VK_BACK).unwrap().text, "д");
+        assert!(word(Some(' ')).after_key(VK_SPACE).is_none()); // two spaces
+        assert!(word(Some(' ')).after_key(0x25).is_none()); // VK_LEFT
     }
 
     #[test]

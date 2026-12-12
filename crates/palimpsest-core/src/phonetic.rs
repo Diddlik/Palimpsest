@@ -55,7 +55,7 @@ pub fn phonetic_score(klid: &str, reinterp: &dyn Reinterpreter) -> f64 {
         .filter(|(latin, cyrillic)| {
             // The virtual-key code of a letter is its uppercase ASCII value, and
             // a zero scan code lets the reinterpreter derive the real one.
-            let key = Key { vk: latin.to_ascii_uppercase() as u32, scan: 0 };
+            let key = Key { vk: latin.to_ascii_uppercase() as u32, ..Key::default() };
             reinterp.reinterpret(&[key], klid) == cyrillic.to_string()
         })
         .count();

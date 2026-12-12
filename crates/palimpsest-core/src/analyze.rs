@@ -111,7 +111,10 @@ struct Candidate {
     /// KLID the OS should switch to if this candidate wins.
     klid: String,
     lang: Lang,
+    /// Unshifted text, which is what gets judged.
     text: String,
+    /// The text with the case it was typed in, which is what gets injected.
+    shown: String,
     score: f64,
     /// Whether the pair that produced this candidate is phonetic.
     phonetic: bool,
@@ -119,7 +122,10 @@ struct Candidate {
 
 /// The current interpretation plus the best plausible alternate found.
 struct Eval {
+    /// Unshifted text, which is what gets judged.
     current_text: String,
+    /// The text as it appears on screen.
+    current_shown: String,
     /// Language of the layout that produced `current_text`.
     current_lang: Lang,
     current_score: f64,
@@ -142,7 +148,10 @@ fn evaluate(
         return None;
     }
     let current_lang = Lang::from_klid(current_layout)?; // unknown layout — can't compare
-    let current_text = reinterp.reinterpret(word, current_layout);
+    // Judge the unshifted text: `!` must keep counting as the digit key it sits on,
+    // and the models are lowercase anyway. Case only matters for what is injected.
+    let plain: Vec<Key> = word.iter().map(|k| Key { shift: false, caps: false, ..*k }).collect();
+    let current_text = reinterp.reinterpret(&plain, current_layout);
     if current_text.chars().count() < MIN_WORD_LEN || has_disqualifying_chars(&current_text) {
         return None;
     }
@@ -151,7 +160,7 @@ fn evaluate(
     let mut best: Option<Candidate> = None;
     for (target, phonetic) in candidate_targets(current_layout, pairs) {
         let Some(target_lang) = Lang::from_klid(target) else { continue };
-        let alt_text = reinterp.reinterpret(word, target);
+        let alt_text = reinterp.reinterpret(&plain, target);
         if alt_text.is_empty() || alt_text == current_text {
             continue;
         }
@@ -163,19 +172,21 @@ fn evaluate(
                 klid: target.to_string(),
                 lang: target_lang,
                 text: alt_text,
+                shown: reinterp.reinterpret(word, target),
                 score: alt_score,
                 phonetic,
             });
         }
     }
 
-    Some(Eval { current_text, current_lang, current_score, best })
+    let current_shown = reinterp.reinterpret(word, current_layout);
+    Some(Eval { current_text, current_shown, current_lang, current_score, best })
 }
 
 fn correction_from(eval: &Eval, candidate: &Candidate) -> Decision {
     Decision::Correct {
-        backspaces: eval.current_text.chars().count(),
-        text: candidate.text.clone(),
+        backspaces: eval.current_shown.chars().count(),
+        text: candidate.shown.clone(),
         target_layout: candidate.klid.clone(),
     }
 }
@@ -249,7 +260,9 @@ pub fn analyze(
     // — a bonus large enough to overturn `ghbdtn` → `привет` would distort every
     // other decision. The manual hotkey still overrides, which is how a word
     // learned by mistake gets corrected anyway.
-    if models.is_user_word(eval.current_lang, &eval.current_text) {
+    if models.is_user_word(eval.current_lang, &eval.current_text)
+        || models.is_user_word(eval.current_lang, &eval.current_shown)
+    {
         return Decision::Keep;
     }
     let Some(candidate) = &eval.best else { return Decision::Keep };
@@ -379,10 +392,11 @@ mod tests {
             keys.iter()
                 .map(|k| {
                     let latin = (k.vk as u8 as char).to_ascii_lowercase();
-                    match lang {
+                    let c = match lang {
                         Some(Lang::Ru) => Self::ru_char(latin),
                         _ => latin,
-                    }
+                    };
+                    if k.shift { c.to_uppercase().next().unwrap() } else { c }
                 })
                 .collect()
         }
@@ -393,9 +407,24 @@ mod tests {
         s.bytes()
             .map(|b| {
                 let vk = b.to_ascii_uppercase() as u32;
-                Key { vk, scan: vk }
+                Key { vk, scan: vk, shift: b.is_ascii_uppercase(), caps: false }
             })
             .collect()
+    }
+
+    #[test]
+    fn correction_keeps_the_case_it_was_typed_in() {
+        let models = Models::builtin();
+        for (typed, expected) in [("Ghbdtn", "Привет"), ("GHBDTN", "ПРИВЕТ"), ("ghbdtn", "привет")] {
+            let auto = analyze(&keys(typed), EN, &pairs(), &FakeReinterp, &models, 0.5);
+            let manual = suggest(&keys(typed), EN, &pairs(), &FakeReinterp, &models);
+            for decision in [auto, manual] {
+                let Decision::Correct { backspaces, text, .. } = decision else {
+                    panic!("{typed} was not corrected");
+                };
+                assert_eq!((backspaces, text.as_str()), (6, expected));
+            }
+        }
     }
 
     fn pairs() -> Vec<LayoutPair> {
