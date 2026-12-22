@@ -252,11 +252,31 @@ fn phonetic_decision(
     }) {
         required += 1.0;
     }
-    if candidate.score - eval.current_score >= required {
+    if candidate.score - eval.current_score >= required
+        && !(context.established_language
+            && short
+            && eval.current_lang == Lang::De
+            && has_german_transposition(models, &eval.current_text))
+    {
         correction_from(eval, candidate)
     } else {
         Decision::Keep
     }
+}
+
+fn has_german_transposition(models: &Models, text: &str) -> bool {
+    let mut letters: Vec<_> = text.chars().collect();
+    let mut swapped = String::with_capacity(text.len());
+    for next in 1..letters.len() {
+        letters.swap(next - 1, next);
+        swapped.clear();
+        swapped.extend(letters.iter().copied());
+        if models.builtin_contains(Lang::De, &swapped) {
+            return true;
+        }
+        letters.swap(next - 1, next);
+    }
+    false
 }
 
 /// Decide whether to **automatically** correct one completed word.
@@ -664,6 +684,31 @@ mod tests {
         assert_eq!(before, Decision::Keep);
         assert!(models.learn(Lang::De, "testx"));
         assert_eq!(analyze(&keys, PHON, &pairs, &readings, &models, 0.5), before);
+    }
+
+    #[test]
+    fn phonetic_german_keeps_a_short_transposition_in_german_context() {
+        let current = "00000407";
+        let pairs = [LayoutPair { phonetic: Some(true), ..LayoutPair::new(current, PHON) }];
+        let models = Models::builtin();
+        let context = AutoContext { established_language: true, ..AutoContext::default() };
+
+        for sensitivity in [0.0, 0.5, 1.0] {
+            assert_eq!(
+                analyze_with_context(
+                    &keys("nehem"), current, &pairs, &FixedReadings("nehem", "нечем"),
+                    &models, sensitivity, &context,
+                ),
+                Decision::Keep,
+            );
+        }
+        assert!(matches!(
+            analyze_with_context(
+                &keys("spasibo"), current, &pairs, &FixedReadings("spasibo", "спасибо"),
+                &models, 0.5, &context,
+            ),
+            Decision::Correct { .. }
+        ));
     }
 
     #[test]

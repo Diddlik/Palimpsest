@@ -154,7 +154,9 @@ Which path `analyze()` takes depends on `LayoutPair::phonetic`:
   sets the required score margin, including for built-in target words.
   Short unknown targets need more evidence. The engine raises the margin for
   uncertain switches when at least two of the last three words support the
-  current language. It stores only the recent evidence, without word text.
+  current language. In established German context, it also keeps short words
+  whose adjacent letters can be swapped to form a built-in German word. It
+  stores only the recent evidence, without word text.
 
 `phonetic` is fingerprinted once at startup (`phonetic::classify_pairs`, probe
 keys through `ToUnicodeEx`) and stored on the pair; `None` means "not yet
