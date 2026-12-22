@@ -13,16 +13,19 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{select, Receiver, Sender};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
 
-use crate::analyze::{analyze, suggest, suggest_text, Decision, Reinterpreter};
+use crate::analyze::{
+    analyze_with_context, known_source, suggest, suggest_text, AutoContext, Decision, Reinterpreter,
+    SwitchPattern,
+};
 use crate::buffer::{Completed, WordBuffer};
 use crate::config::{is_ignored, Config};
-use crate::context::{focused_is_password, Context};
+use crate::context::{edit_position, focused_is_password, Context, EditPosition};
 use crate::events::{Command, CorrectionEvent, EngineEvent};
 use crate::reinterpret::{current_layout_klid, WinReinterpreter};
 use crate::scoring::{Lang, Models};
@@ -32,6 +35,8 @@ use crate::{clipboard, execute, inject, RawKey};
 /// How long to block on the channel before re-checking the stop flag. Keeps
 /// shutdown responsive without busy-waiting.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const LANGUAGE_PAUSE: Duration = Duration::from_secs(8);
+const REJECTION_LIFETIME: Duration = Duration::from_secs(90);
 
 /// How long to keep waiting for the foreground app to service the synthetic
 /// `Ctrl+C`, and how often to re-check while waiting.
@@ -255,6 +260,35 @@ struct LastCorrection {
     from_layout: String,
     /// The boundary char that was re-emitted, if any.
     boundary: Option<char>,
+    position: Option<EditPosition>,
+    target_layout: String,
+    automatic: Option<SwitchPattern>,
+}
+
+#[derive(Default)]
+struct RecentWords {
+    position: Option<EditPosition>,
+    layout: String,
+    last_word: Option<Instant>,
+    // The last three decisions, one bit per word. Only kept dictionary
+    // words count as independent evidence of the user's language.
+    known: u8,
+}
+
+impl RecentWords {
+    fn established(&self, layout: &str, now: Instant) -> bool {
+        self.layout == layout && self.known.count_ones() >= 2
+            && self.last_word.is_some_and(|last| now.duration_since(last) < LANGUAGE_PAUSE)
+    }
+
+    fn push(&mut self, layout: &str, known: bool, now: Instant) {
+        if self.layout != layout || self.last_word.is_none_or(|last| now.duration_since(last) >= LANGUAGE_PAUSE) {
+            self.known = 0;
+        }
+        self.layout = layout.into();
+        self.last_word = Some(now);
+        self.known = ((self.known << 1) | u8::from(known)) & 0b111;
+    }
 }
 
 /// Mutable per-thread engine state.
@@ -270,6 +304,8 @@ struct Engine {
     context: Context,
     last: Option<LastWord>,
     last_correction: Option<LastCorrection>,
+    recent_words: RecentWords,
+    recent_rejection: Option<(SwitchPattern, Instant)>,
     events: Sender<EngineEvent>,
     /// Currently-held modifier keys, so chorded hotkeys can be recognised.
     mods: Modifiers,
@@ -294,6 +330,8 @@ impl Engine {
             context: Context::new(),
             last: None,
             last_correction: None,
+            recent_words: RecentWords::default(),
+            recent_rejection: None,
             events,
             mods: Modifiers::default(),
             clip_seq: clipboard::sequence(),
@@ -317,7 +355,16 @@ impl Engine {
     /// own injected output and OS-injected events. Modifier edges update the held
     /// state; other key-ups are dropped.
     fn on_key(&mut self, key: RawKey) {
-        if key.ours || key.injected {
+        if key.ours {
+            return;
+        }
+        if key.injected {
+            if !key.up {
+                self.last_correction = None;
+                self.recent_words = RecentWords::default();
+                self.last = None;
+                self.buffer.clear();
+            }
             return;
         }
         // Track modifier state from both press and release. Modifiers never form
@@ -333,8 +380,20 @@ impl Engine {
         if !config.enabled {
             self.buffer.clear();
             self.last = None;
+            self.last_correction = None;
+            self.recent_words = RecentWords::default();
+            self.recent_rejection = None;
             return;
         }
+        let position = edit_position();
+        if !self.recent_words.position.zip(position).is_some_and(|(previous, current)| previous.same_field(current)) {
+            if self.recent_words.position.is_some() {
+                self.last = None;
+                self.buffer.clear();
+            }
+            self.recent_words = RecentWords::default();
+        }
+        self.recent_words.position = position;
         if self.matches_hotkey(key.vk, &config) {
             self.on_manual(&config);
             return; // the hotkey itself is not part of any word
@@ -352,7 +411,9 @@ impl Engine {
             self.on_undo();
             return; // the hotkey itself is not part of any word
         }
+        self.last_correction = None;
         if is_layout_switch(key.vk, self.mods.held) {
+            self.recent_words.known = 0;
             return;
         }
         if is_shortcut(self.mods.held) {
@@ -361,6 +422,7 @@ impl Engine {
             // longer something we can safely correct.
             self.buffer.clear();
             self.last = None;
+            self.recent_words.known = 0;
             return;
         }
         // A Shift we released synthetically no longer shifts what is typed.
@@ -371,11 +433,18 @@ impl Engine {
         if let Some(done) = self.buffer.push(key) {
             self.on_word(done, &config);
         } else if self.buffer.len() > before {
-            self.word_layout = current_layout_klid();
+            let layout = current_layout_klid();
+            if !self.recent_words.layout.is_empty() && self.recent_words.layout != layout {
+                self.recent_words.known = 0;
+            }
+            self.word_layout = layout;
         } else if before == 0 {
             self.last = self.last.take().and_then(|last| last.after_key(key.vk));
         } else if key.vk != VK_BACK {
             self.last = None; // the caret moved away mid-word
+        }
+        if self.buffer.is_empty() && !matches!(key.vk, VK_SPACE | VK_BACK) {
+            self.recent_words.known = 0;
         }
     }
 
@@ -401,6 +470,7 @@ impl Engine {
         if let Some(reason) = self.blocked(config) {
             tracing::debug!(%reason, "correction suppressed by context");
             self.last = None;
+            self.recent_words.known = 0;
             return;
         }
         let current = self.word_layout.clone();
@@ -411,23 +481,35 @@ impl Engine {
             self.last = None; // can't safely act on tab/enter-finished words
             return;
         }
-        let decision = analyze(
+        let now = Instant::now();
+        let decision = analyze_with_context(
             &done.keys,
             &current,
             &config.layout_pairs,
             &self.reinterp as &dyn Reinterpreter,
             &self.models,
             config.sensitivity,
+            &AutoContext {
+                established_language: self.recent_words.established(&current, now),
+                recent_rejection: self.recent_rejection
+                    .filter(|(_, when)| config.learn_on_undo && now.duration_since(*when) < REJECTION_LIFETIME)
+                    .map(|(pattern, _)| pattern),
+            },
         );
         self.last = match decision {
             Decision::Keep => {
+                let known = Lang::from_klid(&current)
+                    .is_some_and(|lang| known_source(&self.models, lang, &typed));
+                self.recent_words.push(&current, known, now);
                 Some(LastWord { text: typed, layout: current, boundary: Some(' ') })
             }
             // A corrected word stays reachable, now described by the correction:
             // pressing the manual hotkey converts it straight back.
-            Decision::Correct { .. } => self
-                .run(typed, &current, &decision, Some(' '), false)
-                .map(|(text, layout)| LastWord { text, layout, boundary: Some(' ') }),
+            Decision::Correct { .. } => {
+                self.recent_words.known = 0;
+                self.run(typed, &current, &decision, Some(' '), false)
+                    .map(|(text, layout)| LastWord { text, layout, boundary: Some(' ') })
+            }
         };
     }
 
@@ -462,6 +544,20 @@ impl Engine {
     fn on_tick(&mut self) {
         self.mods.reconcile(modifier_is_down);
         let config = self.config.load();
+        if !config.enabled {
+            self.buffer.clear();
+            self.last = None;
+            self.last_correction = None;
+            self.recent_words = RecentWords::default();
+            self.recent_rejection = None;
+        } else if let Some(previous) = self.recent_words.position {
+            if !edit_position().is_some_and(|current| previous.same_field(current)) {
+                self.buffer.clear();
+                self.last = None;
+                self.last_correction = None;
+                self.recent_words = RecentWords::default();
+            }
+        }
         if !config.enabled || !config.diary_enabled || !config.diary_capture_clipboard {
             // Keep the baseline current while the feature is off, so turning it on
             // doesn't immediately capture whatever was copied earlier.
@@ -496,6 +592,8 @@ impl Engine {
     /// Manual hotkey: force-correct the in-progress word, or the last
     /// space-finished one if nothing is being typed.
     fn on_manual(&mut self, config: &Config) {
+        self.last_correction = None;
+        self.recent_words.known = 0;
         // Entry marker, same purpose as in `on_convert_selection`: distinguishes
         // "the chord never reached the hook" from "it fired but declined".
         tracing::info!("manual hotkey fired");
@@ -567,11 +665,13 @@ impl Engine {
     /// read-only, so every early exit leaves it exactly as it was. Only a
     /// conversion that actually happened has anything to restore.
     fn on_convert_selection(&mut self, config: &Config) {
+        self.last_correction = None;
+        self.recent_words.known = 0;
+        self.buffer.clear();
         // The ways this can end without visibly doing anything all log at INFO,
         // not DEBUG. "I pressed the hotkey and nothing happened" is the hardest
         // report to act on, and none of these lines carries typed text — only a
-        // reason, an exe name, or a KLID — so they cost the user no privacy at the
-        // default level. The text itself stays at DEBUG.
+        // reason, an exe name, or a KLID.
         //
         // This entry marker is the first rung: if it is absent from the log, the
         // chord never reached the hook (e.g. an F-key that is a media key without
@@ -620,7 +720,7 @@ impl Engine {
             text: correction.text.clone(),
             target_layout: correction.target_layout.clone(),
         };
-        // Privacy: selected text only ever appears at DEBUG, never the default level.
+        let before_edit = edit_position();
         tracing::info!(target = %correction.target_layout, "converting selection");
         if let Err(e) = execute::apply(&decision, None) {
             tracing::warn!(error = %e, "selection conversion failed");
@@ -642,6 +742,9 @@ impl Engine {
             corrected_len,
             from_layout: current,
             boundary: None,
+            position: edit_position().filter(|after| before_edit.is_some_and(|before| before.same_field(*after))),
+            target_layout: correction.target_layout.clone(),
+            automatic: None,
         });
         let _ = self.events.send(EngineEvent::Corrected(CorrectionEvent {
             original: selected,
@@ -670,18 +773,29 @@ impl Engine {
         let Decision::Correct { backspaces: _, text, target_layout } = decision else {
             return None;
         };
-        // Privacy: the typed text is only ever logged at DEBUG, never at the
-        // default level — Palimpsest must not record what the user types.
-        tracing::debug!(%target_layout, manual, original = %original, corrected = %text, "correcting");
+        let before_edit = edit_position();
+        tracing::debug!(%target_layout, manual, "correcting");
         if let Err(e) = execute::apply(decision, boundary) {
             tracing::warn!(error = %e, "correction failed");
             return None;
         }
+        let automatic = match (manual, Lang::from_klid(from_layout), Lang::from_klid(target_layout)) {
+            (false, Some(from), Some(to)) => Some(SwitchPattern {
+                from,
+                to,
+                short: original.chars().count() <= 5,
+                known_target: self.models.builtin_contains(to, text),
+            }),
+            _ => None,
+        };
         self.last_correction = Some(LastCorrection {
             original: original.clone(),
             corrected_len: text.chars().count(),
             from_layout: from_layout.to_string(),
             boundary,
+            position: edit_position().filter(|after| before_edit.is_some_and(|before| before.same_field(*after))),
+            target_layout: target_layout.clone(),
+            automatic,
         });
         let _ = self.events.send(EngineEvent::Corrected(CorrectionEvent {
             original,
@@ -700,11 +814,21 @@ impl Engine {
             tracing::info!("undo requested but nothing to undo");
             return;
         };
+        let config = self.config.load();
+        if !config.enabled || self.blocked(&config).is_some()
+            || current_layout_klid() != lc.target_layout
+            || !lc.position.zip(edit_position()).is_some_and(|(saved, current)| saved.same_caret(current))
+        {
+            tracing::info!("undo declined: cannot verify the original editing position");
+            return;
+        }
         // Whatever `last` described is about to be rewritten, and the user has
         // just said they want the text as they typed it — so stop offering to
         // convert it rather than pointing at stale contents.
         self.last = None;
-        tracing::debug!(original = %lc.original, "undoing last correction");
+        self.buffer.clear();
+        self.recent_words.known = 0;
+        tracing::debug!("undoing last correction");
         if let Err(e) = execute::undo(&lc.original, lc.corrected_len, &lc.from_layout, lc.boundary) {
             tracing::warn!(error = %e, "undo failed");
             return;
@@ -726,15 +850,13 @@ impl Engine {
         if !self.config.load().learn_on_undo {
             return;
         }
-        let Some(lang) = Lang::from_klid(&lc.from_layout) else {
-            return; // unsupported layout — nothing to score it against anyway
-        };
+        let Some(pattern) = lc.automatic else { return };
+        self.recent_rejection = Some((pattern, Instant::now()));
+        let lang = pattern.from;
         if !self.models.learn(lang, &lc.original) {
             return; // already known, or not a single learnable word
         }
-        // Privacy: like every other path that touches typed text, the word
-        // itself is logged only at DEBUG.
-        tracing::debug!(lang = lang.code(), word = %lc.original, "learned word from undo");
+        tracing::debug!(lang = lang.code(), "learned word from undo");
         let _ = self.events.send(EngineEvent::Learned {
             lang: lang.code().to_string(),
             word: lc.original.trim().to_lowercase(),
@@ -783,6 +905,21 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::config::{MOD_CONTROL, MOD_SHIFT};
+
+    #[test]
+    fn language_evidence_is_local_to_recent_words_in_the_same_layout() {
+        let mut words = RecentWords::default();
+        let now = Instant::now();
+        words.push("de", true, now);
+        assert!(!words.established("de", now));
+        words.push("de", true, now);
+        words.push("de", false, now);
+        assert!(words.established("de", now));
+        assert!(!words.established("ru", now));
+        assert!(!words.established("de", now + LANGUAGE_PAUSE));
+        words.push("de", false, now);
+        assert!(!words.established("de", now));
+    }
 
     #[test]
     fn modifier_bits_map_generic_and_lr() {

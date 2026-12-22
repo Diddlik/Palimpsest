@@ -26,7 +26,7 @@ const I18N = {
 
     sensitivity: "Sensitivity",
     sensitivityHint:
-      "How sure Palimpsest must be before it corrects. Lower is more cautious (fewer false positives); higher is more eager.",
+      "Lower values require stronger evidence before switching, including when a phonetic reading is in the dictionary.",
     cautious: "Cautious",
     eager: "Eager",
 
@@ -64,7 +64,7 @@ const I18N = {
       "Select any text, then press this to retype it in the other layout (e.g. “ghbdtn” → “привет”). Default Ctrl+Shift+F8; a modifier chord works on every keyboard. Esc cancels.",
     undoHotkey: "Undo hotkey",
     undoHotkeyHint:
-      "Reverts the last correction without leaving what you are typing — the same as “Undo last”. Default Ctrl+Shift+F10. Esc cancels.",
+      "Use immediately after a correction, while focus and the Windows caret are still at the edit. Default Ctrl+Shift+F10. Esc cancels hotkey setup.",
 
     startupAndLogs: "Startup and diagnostics",
     autostart: "Launch Palimpsest at login",
@@ -95,7 +95,7 @@ const I18N = {
 
     learnedWords: "Learned words",
     forgetAll: "Forget all",
-    learnOnUndo: "Learn a word when I undo its correction",
+    learnOnUndo: "Learn a word when I undo an automatic correction",
     learnedWordsHint:
       "Undoing a correction tells Palimpsest the word was right as typed, so it stops correcting it. Stored locally in <code>user_words.json</code>, never sent anywhere. Turn the setting off to save nothing at all.",
     nothingLearned: "Nothing learned yet.",
@@ -208,7 +208,7 @@ const I18N = {
 
     sensitivity: "Чувствительность",
     sensitivityHint:
-      "Насколько Palimpsest должен быть уверен, прежде чем исправлять. Ниже — осторожнее (меньше ложных срабатываний), выше — решительнее.",
+      "При низкой чувствительности нужны более веские основания для смены раскладки, даже если фонетический вариант есть в словаре.",
     cautious: "Осторожно",
     eager: "Решительно",
 
@@ -246,7 +246,7 @@ const I18N = {
       "Выделите любой текст и нажмите это сочетание, чтобы ввести его заново в другой раскладке (например, «ghbdtn» → «привет»). По умолчанию Ctrl+Shift+F8; сочетание с модификатором работает на любой клавиатуре. Esc — отмена.",
     undoHotkey: "Горячая клавиша отмены",
     undoHotkeyHint:
-      "Отменяет последнее исправление, не отрываясь от набора, — то же, что «Отменить последнее». По умолчанию Ctrl+Shift+F10. Esc — отмена.",
+      "Используйте сразу после исправления, пока фокус и курсор Windows остаются на месте правки. По умолчанию Ctrl+Shift+F10. Esc отменяет настройку сочетания.",
 
     startupAndLogs: "Запуск и диагностика",
     autostart: "Запускать Palimpsest при входе в систему",
@@ -277,7 +277,7 @@ const I18N = {
 
     learnedWords: "Выученные слова",
     forgetAll: "Забыть все",
-    learnOnUndo: "Запоминать слово, когда я отменяю его исправление",
+    learnOnUndo: "Запоминать слово, когда я отменяю автоматическое исправление",
     learnedWordsHint:
       "Отмена исправления говорит Palimpsest, что слово было набрано правильно, и он перестаёт его исправлять. Слова лежат локально в <code>user_words.json</code> и никуда не отправляются. Выключите настройку, чтобы не сохранялось ничего.",
     nothingLearned: "Пока ничего не выучено.",
@@ -390,7 +390,7 @@ const I18N = {
 
     sensitivity: "Чутливість",
     sensitivityHint:
-      "Наскільки Palimpsest має бути впевнений, перш ніж виправляти. Нижче — обережніше (менше хибних спрацювань), вище — рішучіше.",
+      "За нижчої чутливості потрібні вагоміші підстави для зміни розкладки, навіть якщо фонетичний варіант є у словнику.",
     cautious: "Обережно",
     eager: "Рішуче",
 
@@ -428,7 +428,7 @@ const I18N = {
       "Виділіть будь-який текст і натисніть це сполучення, щоб увести його заново в іншій розкладці (наприклад, «ghbdtn» → «привет»). Типово Ctrl+Shift+F8; сполучення з модифікатором працює на будь-якій клавіатурі. Esc — скасування.",
     undoHotkey: "Гаряча клавіша скасування",
     undoHotkeyHint:
-      "Скасовує останнє виправлення, не відриваючись від набору, — те саме, що «Скасувати останнє». Типово Ctrl+Shift+F10. Esc — скасування.",
+      "Використовуйте одразу після виправлення, поки фокус і курсор Windows залишаються на місці правки. Типово Ctrl+Shift+F10. Esc скасовує налаштування сполучення.",
 
     startupAndLogs: "Запуск і діагностика",
     autostart: "Запускати Palimpsest під час входу в систему",
@@ -459,7 +459,7 @@ const I18N = {
 
     learnedWords: "Вивчені слова",
     forgetAll: "Забути все",
-    learnOnUndo: "Запам'ятовувати слово, коли я скасовую його виправлення",
+    learnOnUndo: "Запам'ятовувати слово, коли я скасовую автоматичне виправлення",
     learnedWordsHint:
       "Скасування виправлення каже Palimpsest, що слово було набране правильно, і він перестає його виправляти. Слова лежать локально у <code>user_words.json</code> і нікуди не надсилаються. Вимкніть налаштування, щоб не зберігалося нічого.",
     nothingLearned: "Поки нічого не вивчено.",
@@ -572,7 +572,7 @@ const I18N = {
 
     sensitivity: "Empfindlichkeit",
     sensitivityHint:
-      "Wie sicher sich Palimpsest sein muss, bevor es korrigiert. Niedriger ist vorsichtiger (weniger Fehlkorrekturen), höher ist eifriger.",
+      "Bei niedriger Empfindlichkeit braucht Palimpsest stärkere Hinweise für einen Wechsel. Das gilt auch bei Wörterbuchtreffern in phonetischen Layouts.",
     cautious: "Vorsichtig",
     eager: "Eifrig",
 
@@ -610,7 +610,7 @@ const I18N = {
       "Beliebigen Text markieren und dieses Kürzel drücken, um ihn in der anderen Belegung neu zu schreiben (z. B. „ghbdtn“ → „привет“). Standard ist Strg+Umschalt+F8; eine Kombination mit Modifikator funktioniert auf jeder Tastatur. Esc bricht ab.",
     undoHotkey: "Kürzel zum Rückgängigmachen",
     undoHotkeyHint:
-      "Macht die letzte Korrektur rückgängig, ohne das Tippen zu unterbrechen — dasselbe wie „Letzte rückgängig“. Standard ist Strg+Umschalt+F10. Esc bricht ab.",
+      "Direkt nach der Korrektur verwenden, solange Fokus und Windows-Textcursor an der korrigierten Stelle sind. Standard ist Strg+Umschalt+F10. Esc bricht die Kürzelwahl ab.",
 
     startupAndLogs: "Start und Diagnose",
     autostart: "Palimpsest bei der Anmeldung starten",
@@ -641,7 +641,7 @@ const I18N = {
 
     learnedWords: "Gelernte Wörter",
     forgetAll: "Alle vergessen",
-    learnOnUndo: "Wort lernen, wenn ich seine Korrektur rückgängig mache",
+    learnOnUndo: "Wort beim Rückgängigmachen einer automatischen Korrektur lernen",
     learnedWordsHint:
       "Eine rückgängig gemachte Korrektur sagt Palimpsest, dass das Wort so richtig war, und es korrigiert es nicht mehr. Lokal in <code>user_words.json</code> gespeichert, niemals irgendwohin gesendet. Die Einstellung ausschalten, um gar nichts zu speichern.",
     nothingLearned: "Noch nichts gelernt.",

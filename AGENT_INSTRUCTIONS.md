@@ -148,13 +148,13 @@ Which path `analyze()` takes depends on `LayoutPair::phonetic`:
 
 - **Positional** (ЙЦУКЕН, `00000419`) — wrong-layout text is phonotactically
   illegal (`ghbdtn`), so the bigram margin decides, scaled by sensitivity.
-- **Phonetic** (`a0000419` and friends, each Cyrillic letter on its Latin
-  sound-alike key) — wrong-layout text is a legal-looking romanization
-  (`privet`), so the margin collapses and the *wordlists* decide instead:
-  correct only when the Cyrillic reading is a real word and the Latin one is
-  not, and only from `MIN_PHONETIC_WORD_LEN` characters up. When both readings
-  are words (`net`/`нет`, `son`/`сон`, `mir`/`мир`) auto always keeps — no global
-  rule can know which was meant.
+- **Phonetic** (`a0000419` and friends) — both readings need at least four
+  characters. Keep known source words, including English on German, and
+  four-letter source words one letter short of a dictionary entry. Sensitivity
+  sets the required score margin, including for built-in target words.
+  Short unknown targets need more evidence. The engine raises the margin for
+  uncertain switches when at least two of the last three words support the
+  current language. It stores only the recent evidence, without word text.
 
 `phonetic` is fingerprinted once at startup (`phonetic::classify_pairs`, probe
 keys through `ToUnicodeEx`) and stored on the pair; `None` means "not yet
@@ -163,9 +163,9 @@ the pre-phonetic behaviour rather than misfiring. A user override in Settings is
 never overwritten.
 
 On top of both sits the user's own dictionary (`user_dict.rs`), learned by
-undoing a correction. `analyze()` treats a user word as a **veto on automatic
-correction**, not as a score bonus — a bonus large enough to overturn a wide
-margin like `ghbdtn` → `привет` (~7 nats) would distort every other decision.
+undoing an automatic correction. `analyze()` uses a user word only as an
+automatic veto on the source. Automatic candidate scores and target lookups
+use the built-in dictionary exclusively.
 `suggest()` (the manual hotkey) deliberately ignores the veto, which is how a
 word learned by mistake can still be converted.
 
@@ -229,6 +229,12 @@ The chord is still physically held when the engine reacts, so without it the
 backspaces run as Ctrl+Backspace (eating a whole word) and the retyped text is
 swallowed as shortcuts.
 
+Undo is available at the original edit position while the same layout remains
+active and Windows exposes an unchanged caret. Any intervening key-down other
+than a modifier or the Undo chord invalidates the edit. Only automatic Undo
+teaches a word. It raises the threshold for similar phonetic decisions for
+90 seconds when learning is enabled. That adjustment lives only in memory.
+
 `undo_hotkey` field-defaults to the shipped chord rather than to `0`, so an
 upgrade picks it up; the older two default to `0` because a partial file could
 otherwise resurrect a *bare* typing key. An explicit `0` always means "the user
@@ -288,7 +294,7 @@ and restores the clipboard. Three rules it has already been broken by:
   by adding a plausibility check back.
 - **Its no-op paths log at INFO.** "I pressed it and nothing happened" is
   otherwise undiagnosable. Those lines carry a reason, an exe name, or a KLID —
-  never typed text, which stays at DEBUG. Keep that split when adding paths.
+  never typed text. Keep that split when adding paths.
 
 ## Testing
 
@@ -311,7 +317,7 @@ desktop is manual and must be flagged as such, not automated away.
   switchable, listable, and erasable from Settings. Keep every one of those
   properties on both:
   - The **learned-word dictionary** (`user_dict.rs`, `user_words.json`). Undoing
-    a correction stores that single word so it is not corrected again.
+    an automatic correction stores that single word so it is not corrected again.
     Switchable via `Config::learn_on_undo` (**on** by default), listed and
     individually erasable in Settings → History → Learned words. Do not extend it
     to phrases, context, or frequency counts.

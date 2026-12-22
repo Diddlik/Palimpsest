@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, RECT};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -87,6 +87,67 @@ pub(crate) fn image_path_for_pid(pid: u32, buf: &mut [u16]) -> Option<usize> {
         result.ok()?;
     }
     Some(len as usize)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EditPosition {
+    foreground: isize,
+    focus: isize,
+    caret: Option<(isize, RECT)>,
+}
+
+impl EditPosition {
+    pub(crate) fn same_field(self, other: Self) -> bool {
+        self.foreground == other.foreground && self.focus == other.focus
+    }
+
+    pub(crate) fn same_caret(self, other: Self) -> bool {
+        self.same_field(other) && self.caret.is_some() && self.caret == other.caret
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_requires_the_original_field_and_a_verified_caret() {
+        let original = EditPosition {
+            foreground: 1,
+            focus: 2,
+            caret: Some((2, RECT { left: 10, right: 11, top: 20, bottom: 30 })),
+        };
+        assert!(original.same_caret(original));
+        assert!(!original.same_caret(EditPosition { focus: 3, ..original }));
+        assert!(!original.same_caret(EditPosition { caret: None, ..original }));
+        assert!(!original.same_caret(EditPosition {
+            caret: Some((2, RECT { left: 40, right: 41, top: 20, bottom: 30 })),
+            ..original
+        }));
+    }
+}
+
+pub(crate) fn edit_position() -> Option<EditPosition> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        if tid == 0 {
+            return None;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(tid, &mut info).ok()?;
+        if info.hwndFocus.0.is_null() || GetForegroundWindow() != hwnd {
+            return None;
+        }
+        Some(EditPosition {
+            foreground: hwnd.0 as isize,
+            focus: info.hwndFocus.0 as isize,
+            caret: (!info.hwndCaret.0.is_null()).then_some((info.hwndCaret.0 as isize, info.rcCaret)),
+        })
+    }
 }
 
 /// Best-effort: is the control with keyboard focus a native password edit box?

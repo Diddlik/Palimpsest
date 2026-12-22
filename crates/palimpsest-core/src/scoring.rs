@@ -214,6 +214,43 @@ impl Models {
         }
     }
 
+    /// Automatic decisions use learned words solely as a veto on the source.
+    pub(crate) fn builtin_score(&self, lang: Lang, text: &str) -> f64 {
+        let word = text.to_lowercase();
+        let model = self.model(lang);
+        model.ngram.score(&word) + if model.knows(&word) { DICT_BONUS } else { 0.0 }
+    }
+
+    pub(crate) fn builtin_contains(&self, lang: Lang, text: &str) -> bool {
+        self.model(lang).knows(&text.to_lowercase())
+    }
+
+    /// A one-letter extension in the built-in dictionary. The sorted range
+    /// starts at the prefix and only inspects the first longer key.
+    pub(crate) fn has_one_letter_extension(&self, lang: Lang, text: &str) -> bool {
+        use fst::{IntoStreamer, Streamer};
+        let word = text.to_lowercase();
+        let mut keys = self.model(lang).dict.range().gt(&word).into_stream();
+        let Some(next) = keys.next().and_then(|key| std::str::from_utf8(key).ok()) else {
+            return false;
+        };
+        // The first descendant may itself have multiple extra letters
+        // (e.g. "vide..." before "video"). Probe exact one-letter extensions
+        // if this prefix occurs at all.
+        let alphabet = match lang {
+            Lang::De => "abcdefghijklmnopqrstuvwxyzäöüß",
+            Lang::En => "abcdefghijklmnopqrstuvwxyz",
+            Lang::Ru => "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+        };
+        let mut extended = word.clone();
+        next.starts_with(&word) && alphabet.chars().any(|letter| {
+            extended.push(letter);
+            let found = self.model(lang).knows(&extended);
+            extended.pop();
+            found
+        })
+    }
+
     /// Whether `text` is a real word of `lang` — in the built-in wordlist or the
     /// user's own. This is the primary signal on the phonetic path, where a
     /// romanization is always phonotactically plausible and only "is it a word"

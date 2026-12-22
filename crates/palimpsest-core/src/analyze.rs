@@ -143,6 +143,7 @@ fn evaluate(
     pairs: &[LayoutPair],
     reinterp: &dyn Reinterpreter,
     models: &Models,
+    score: fn(&Models, Lang, &str) -> f64,
 ) -> Option<Eval> {
     if word.len() < MIN_WORD_LEN {
         return None;
@@ -155,7 +156,7 @@ fn evaluate(
     if current_text.chars().count() < MIN_WORD_LEN || has_disqualifying_chars(&current_text) {
         return None;
     }
-    let current_score = models.score(current_lang, &current_text);
+    let current_score = score(models, current_lang, &current_text);
 
     let mut best: Option<Candidate> = None;
     for (target, phonetic) in candidate_targets(current_layout, pairs) {
@@ -164,7 +165,7 @@ fn evaluate(
         if alt_text.is_empty() || alt_text == current_text {
             continue;
         }
-        let alt_score = models.score(target_lang, &alt_text);
+        let alt_score = score(models, target_lang, &alt_text);
         if alt_score >= ALT_PLAUSIBILITY_FLOOR
             && best.as_ref().is_none_or(|c| alt_score > c.score)
         {
@@ -197,39 +198,64 @@ fn correction_from(eval: &Eval, candidate: &Candidate) -> Decision {
 /// signal to fall back on — so short words are left to the manual hotkey.
 const MIN_PHONETIC_WORD_LEN: usize = 4;
 
-/// The decision for a phonetic pair, where the bigram margin is not a usable
-/// signal (see [`crate::phonetic`]). Here the question is not "is this
-/// phonotactically plausible" — a romanization always is — but "is this a real
-/// word", so the wordlists decide:
-///
-/// | alternate is a word | current is a word | verdict                        |
-/// |---------------------|-------------------|--------------------------------|
-/// | yes                 | no                | correct (`spasibo` → `спасибо`)|
-/// | no                  | yes               | keep                           |
-/// | yes                 | yes               | keep — ambiguous, manual only   |
-/// | no                  | no                | fall back to the bigram margin  |
-///
-/// The both-are-words row is where phonetic layouts generate false positives
-/// (`privet`, `net`, `to`, `son`, `mir`), and no global rule can resolve it —
-/// which reading is meant depends on the person. Auto keeps; the manual hotkey
-/// and the learned-word dictionary settle it per user.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SwitchPattern {
+    pub(crate) from: Lang,
+    pub(crate) to: Lang,
+    pub(crate) short: bool,
+    pub(crate) known_target: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct AutoContext {
+    pub(crate) established_language: bool,
+    pub(crate) recent_rejection: Option<SwitchPattern>,
+}
+
+pub(crate) fn known_source(models: &Models, lang: Lang, text: &str) -> bool {
+    models.builtin_contains(lang, text)
+        || (lang == Lang::De && models.builtin_contains(Lang::En, text))
+}
+
+/// A phonetic reading is often plausible in both layouts. Protect known
+/// source words and require stronger evidence for uncertain alternatives.
 fn phonetic_decision(
     eval: &Eval,
     candidate: &Candidate,
     models: &Models,
     sensitivity: f32,
+    context: &AutoContext,
 ) -> Decision {
-    let alt_is_word = models.is_word(candidate.lang, &candidate.text);
-    let current_is_word = models.is_word(eval.current_lang, &eval.current_text);
-    match (alt_is_word, current_is_word) {
-        (true, false) if candidate.text.chars().count() >= MIN_PHONETIC_WORD_LEN => {
-            correction_from(eval, candidate)
-        }
-        (true, false) => Decision::Keep, // too short to risk automatically
-        (false, false) if candidate.score - eval.current_score >= margin_for(sensitivity) => {
-            correction_from(eval, candidate)
-        }
-        _ => Decision::Keep,
+    let len = eval.current_text.chars().count();
+    if len < MIN_PHONETIC_WORD_LEN
+        || candidate.text.chars().count() < MIN_PHONETIC_WORD_LEN
+    {
+        return Decision::Keep;
+    }
+    if known_source(models, eval.current_lang, &eval.current_text)
+        || (len == MIN_PHONETIC_WORD_LEN
+            && models.has_one_letter_extension(eval.current_lang, &eval.current_text))
+    {
+        return Decision::Keep;
+    }
+    let known_target = models.builtin_contains(candidate.lang, &candidate.text);
+    let short = len <= 5;
+    let mut required = margin_for(sensitivity);
+    if !known_target && len < 8 {
+        required += 0.6;
+    }
+    if context.established_language && (short || !known_target) {
+        required += 1.0;
+    }
+    if context.recent_rejection == Some(SwitchPattern {
+        from: eval.current_lang, to: candidate.lang, short, known_target,
+    }) {
+        required += 1.0;
+    }
+    if candidate.score - eval.current_score >= required {
+        correction_from(eval, candidate)
+    } else {
+        Decision::Keep
     }
 }
 
@@ -252,7 +278,19 @@ pub fn analyze(
     models: &Models,
     sensitivity: f32,
 ) -> Decision {
-    let Some(eval) = evaluate(word, current_layout, pairs, reinterp, models) else {
+    analyze_with_context(word, current_layout, pairs, reinterp, models, sensitivity, &AutoContext::default())
+}
+
+pub(crate) fn analyze_with_context(
+    word: &[Key],
+    current_layout: &str,
+    pairs: &[LayoutPair],
+    reinterp: &dyn Reinterpreter,
+    models: &Models,
+    sensitivity: f32,
+    context: &AutoContext,
+) -> Decision {
+    let Some(eval) = evaluate(word, current_layout, pairs, reinterp, models, Models::builtin_score) else {
         return Decision::Keep;
     };
     // The user undid a correction of this exact word, so they have told us it is
@@ -267,7 +305,7 @@ pub fn analyze(
     }
     let Some(candidate) = &eval.best else { return Decision::Keep };
     if candidate.phonetic {
-        return phonetic_decision(&eval, candidate, models, sensitivity);
+        return phonetic_decision(&eval, candidate, models, sensitivity, context);
     }
     if candidate.score - eval.current_score >= margin_for(sensitivity) {
         correction_from(&eval, candidate)
@@ -288,7 +326,7 @@ pub fn suggest(
     reinterp: &dyn Reinterpreter,
     models: &Models,
 ) -> Decision {
-    let Some(eval) = evaluate(word, current_layout, pairs, reinterp, models) else {
+    let Some(eval) = evaluate(word, current_layout, pairs, reinterp, models, Models::score) else {
         return Decision::Keep;
     };
     let Some(candidate) = &eval.best else { return Decision::Keep };
@@ -579,6 +617,73 @@ mod tests {
     /// A phonetic Russian layout, as installed on machines that prefer
     /// sound-alike input. `Lang::from_klid` still resolves it to Russian.
     const PHON: &str = "a0000419";
+
+    struct FixedReadings(&'static str, &'static str);
+
+    impl Reinterpreter for FixedReadings {
+        fn reinterpret(&self, _: &[Key], layout: &str) -> String {
+            if layout == PHON { self.1 } else { self.0 }.into()
+        }
+    }
+
+    #[test]
+    fn phonetic_short_unknown_words_never_switch() {
+        let pairs = [LayoutPair { phonetic: Some(true), ..LayoutPair::new("00000407", PHON) }];
+        let models = Models::builtin();
+        assert_eq!(
+            analyze(&keys("ci"), "00000407", &pairs, &FixedReadings("ci", "ци"), &models, 0.5),
+            Decision::Keep,
+        );
+    }
+
+    #[test]
+    fn phonetic_german_keeps_english_and_likely_short_typos() {
+        let pairs = [LayoutPair { phonetic: Some(true), ..LayoutPair::new("00000407", PHON) }];
+        let models = Models::builtin();
+        for (latin, russian) in [("process", "процесс"), ("vide", "виде")] {
+            for sensitivity in [0.0, 0.5, 1.0] {
+                assert_eq!(
+                    analyze(&keys(latin), "00000407", &pairs, &FixedReadings(latin, russian), &models, sensitivity),
+                    Decision::Keep,
+                );
+            }
+        }
+        assert!(matches!(
+            analyze(&keys("spasibo"), "00000407", &pairs, &FixedReadings("spasibo", "спасибо"), &models, 0.5),
+            Decision::Correct { .. }
+        ));
+    }
+
+    #[test]
+    fn learned_word_cannot_trigger_a_correction_in_the_other_direction() {
+        let pairs = [LayoutPair { phonetic: Some(true), ..LayoutPair::new("00000407", PHON) }];
+        let models = Models::builtin();
+        let readings = FixedReadings("testx", "тестх");
+        let keys = keys("testx");
+        let before = analyze(&keys, PHON, &pairs, &readings, &models, 0.5);
+        assert_eq!(before, Decision::Keep);
+        assert!(models.learn(Lang::De, "testx"));
+        assert_eq!(analyze(&keys, PHON, &pairs, &readings, &models, 0.5), before);
+    }
+
+    #[test]
+    fn established_language_and_recent_undo_raise_the_bar_for_short_switches() {
+        let pairs = [LayoutPair { phonetic: Some(true), ..LayoutPair::new("00000407", PHON) }];
+        let models = Models::builtin();
+        let current = "00000407";
+        let keys = keys("majak");
+        let readings = FixedReadings("majak", "маяк");
+        let decide = |context: AutoContext| {
+            analyze_with_context(&keys, current, &pairs, &readings, &models, 0.0, &context)
+        };
+        assert!(matches!(decide(AutoContext::default()), Decision::Correct { .. }));
+        assert_eq!(decide(AutoContext {
+            established_language: true,
+            recent_rejection: Some(SwitchPattern {
+                from: Lang::De, to: Lang::Ru, short: true, known_target: true,
+            }),
+        }), Decision::Keep);
+    }
 
     /// Fake *phonetic* reinterpreter: every Latin key carries its Cyrillic
     /// sound-alike, so `privet` is what `привет` looks like typed on a Latin
